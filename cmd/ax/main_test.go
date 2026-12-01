@@ -19,6 +19,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -203,6 +205,116 @@ func TestRunApplyEmptyDocuments(t *testing.T) {
 					t.Fatalf("expected workspace %q to be created: %v", name, err)
 				}
 				wantOutput.WriteString("workspace.ax.io/" + name + " created\n")
+			}
+			data, err := os.ReadFile(output.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != wantOutput.String() {
+				t.Fatalf("expected output %q, got %q", wantOutput.String(), data)
+			}
+		})
+	}
+}
+
+func TestRunApplyURL(t *testing.T) {
+	const first = "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: first\nspec: {}\n"
+	second := strings.Replace(first, "name: first", "name: second", 1)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ok.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(first + "---\n" + second))
+	})
+	mux.HandleFunc("/missing.yaml", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/error.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})
+	mux.HandleFunc("/exact-limit.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(first + "# " + strings.Repeat("a", maxManifestBytes-len(first)-2)))
+	})
+	mux.HandleFunc("/oversized.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(first + "# " + strings.Repeat("a", maxManifestBytes)))
+	})
+	mux.HandleFunc("/slow.yaml", func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+	var httpSrv *httptest.Server
+	mux.HandleFunc("/downgrade.yaml", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, httpSrv.URL+"/ok.yaml", http.StatusFound)
+	})
+	httpSrv = httptest.NewServer(mux)
+	t.Cleanup(httpSrv.Close)
+	tlsSrv := httptest.NewTLSServer(mux)
+	t.Cleanup(tlsSrv.Close)
+	tlsClient := tlsSrv.Client()
+	tlsClient.CheckRedirect = checkManifestRedirect
+
+	for _, tc := range []struct {
+		name      string
+		flag      string
+		url       string
+		client    *http.Client
+		wantNames []string
+		wantErr   string
+	}{
+		{name: "http multi-doc", flag: "-f", url: httpSrv.URL + "/ok.yaml", wantNames: []string{"first", "second"}},
+		{name: "uppercase scheme", flag: "-f", url: strings.Replace(httpSrv.URL, "http://", "HTTP://", 1) + "/ok.yaml", wantNames: []string{"first", "second"}},
+		{name: "long file flag", flag: "--file", url: httpSrv.URL + "/ok.yaml", wantNames: []string{"first", "second"}},
+		{name: "https", flag: "-f", url: tlsSrv.URL + "/ok.yaml", client: tlsClient, wantNames: []string{"first", "second"}},
+		{name: "https to http redirect refused", flag: "-f", url: tlsSrv.URL + "/downgrade.yaml", client: tlsClient, wantErr: "refusing redirect from https to http"},
+		{name: "not found", flag: "-f", url: httpSrv.URL + "/missing.yaml", wantErr: "unexpected HTTP status 404"},
+		{name: "server error", flag: "-f", url: httpSrv.URL + "/error.yaml", wantErr: "unexpected HTTP status 500"},
+		{name: "exact size limit", flag: "-f", url: httpSrv.URL + "/exact-limit.yaml", wantNames: []string{"first"}},
+		{name: "exceeds size limit", flag: "-f", url: httpSrv.URL + "/oversized.yaml", wantErr: "manifest exceeds"},
+		{name: "timeout", flag: "-f", url: httpSrv.URL + "/slow.yaml", client: &http.Client{Timeout: 50 * time.Millisecond}, wantErr: "Client.Timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.client != nil {
+				prev := manifestHTTPClient
+				manifestHTTPClient = tc.client
+				t.Cleanup(func() { manifestHTTPClient = prev })
+			}
+			s := memory.NewStore()
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := server.NewServer(s, newTestTaskManager(substratetest.NewServer(t))).GRPCServer()
+			t.Cleanup(srv.Stop)
+			go func() { _ = srv.Serve(listener) }()
+
+			output, err := os.CreateTemp(t.TempDir(), "stdout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout := os.Stdout
+			os.Stdout = output
+			t.Cleanup(func() {
+				os.Stdout = stdout
+				_ = output.Close()
+			})
+
+			runErr := runApply(listener.Addr().String(), nil, []string{tc.flag, tc.url})
+			if tc.wantErr == "" {
+				if runErr != nil {
+					t.Fatal(runErr)
+				}
+			} else if runErr == nil || !strings.Contains(runErr.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, runErr)
+			}
+			var wantOutput strings.Builder
+			for _, name := range tc.wantNames {
+				if _, err := s.GetWorkspace(context.Background(), "default", name); err != nil {
+					t.Fatalf("expected workspace %q to be created: %v", name, err)
+				}
+				wantOutput.WriteString("workspace.ax.io/" + name + " created\n")
+			}
+			if len(tc.wantNames) == 0 {
+				if _, err := s.GetWorkspace(context.Background(), "default", "first"); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("expected no workspace created on fetch failure, got %v", err)
+				}
 			}
 			data, err := os.ReadFile(output.Name())
 			if err != nil {
