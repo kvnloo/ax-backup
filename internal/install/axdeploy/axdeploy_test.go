@@ -15,12 +15,15 @@
 package axdeploy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -180,13 +183,20 @@ func TestEnsureDigestPinnedValidatesReferences(t *testing.T) {
 }
 
 type fakeExecRunner struct {
-	calls [][]string
-	runFn func(args []string) (executil.Result, error)
+	calls  [][]string
+	stdins []string
+	runFn  func(args []string) (executil.Result, error)
 }
 
 func (f *fakeExecRunner) LookPath(file string) (string, error) { return "/usr/bin/" + file, nil }
 func (f *fakeExecRunner) Run(_ context.Context, spec executil.Spec) (executil.Result, error) {
 	f.calls = append(f.calls, append([]string{spec.Name}, spec.Args...))
+	var stdin string
+	if spec.Stdin != nil {
+		b, _ := io.ReadAll(spec.Stdin)
+		stdin = string(b)
+	}
+	f.stdins = append(f.stdins, stdin)
 	return f.runFn(spec.Args)
 }
 
@@ -380,4 +390,191 @@ func TestStopTunnel(t *testing.T) {
 	if err != nil || len(tunnels) != 1 || tunnels[0].Namespace != "ax-system" {
 		t.Errorf("expected only the tunnel to ax-system to be left, got %+v, error %v", tunnels, err)
 	}
+}
+
+func TestStartPostgres(t *testing.T) {
+	t.Run("fresh_cluster_creates_namespace_secret_and_applies_without_waiting", func(t *testing.T) {
+		r := &fakeExecRunner{
+			runFn: func(args []string) (executil.Result, error) {
+				if slices.Contains(args, "get") && slices.Contains(args, "secret") {
+					return executil.Result{Stderr: `Error from server (NotFound): secrets "ax-postgres" not found`}, errors.New("exit status 1")
+				}
+				return executil.Result{}, nil
+			},
+		}
+		var out bytes.Buffer
+		err := StartPostgres(context.Background(), PostgresOptions{
+			KubeContext: "ax-local",
+			Namespace:   "ax-dev",
+			Runner:      r,
+			Out:         &out,
+		})
+		if err != nil {
+			t.Fatalf("StartPostgres: %v", err)
+		}
+		wantCalls := []string{
+			"/usr/bin/kubectl --context ax-local create namespace ax-dev",
+			"/usr/bin/kubectl --context ax-local -n ax-dev get secret ax-postgres -o name",
+			"/usr/bin/kubectl --context ax-local create -f -",
+			"/usr/bin/kubectl --context ax-local apply -f -",
+		}
+		if len(r.calls) != len(wantCalls) {
+			t.Fatalf("got %d calls %v, want %d %v", len(r.calls), r.calls, len(wantCalls), wantCalls)
+		}
+		for i, want := range wantCalls {
+			if got := strings.Join(r.calls[i], " "); got != want {
+				t.Errorf("call %d = %q, want %q", i, got, want)
+			}
+		}
+		applied := r.stdins[3]
+		if !strings.Contains(applied, "kind: StatefulSet") || !strings.Contains(applied, "namespace: ax-dev") {
+			t.Errorf("unexpected applied ax-postgres manifest:\n%s", applied)
+		}
+	})
+
+	t.Run("existing_namespace_and_secret_are_preserved", func(t *testing.T) {
+		r := &fakeExecRunner{
+			runFn: func(args []string) (executil.Result, error) {
+				if slices.Contains(args, "namespace") {
+					return executil.Result{Stderr: `Error from server (AlreadyExists): namespaces "ax-system" already exists`}, errors.New("exit status 1")
+				}
+				return executil.Result{Stdout: "secret/ax-postgres\n"}, nil
+			},
+		}
+		if err := StartPostgres(context.Background(), PostgresOptions{Runner: r}); err != nil {
+			t.Fatalf("StartPostgres: %v", err)
+		}
+		if len(r.calls) != 3 {
+			t.Fatalf("expected 3 calls (create ns, get secret, apply), got %d: %v", len(r.calls), r.calls)
+		}
+	})
+
+	t.Run("namespace_error_stops_before_secret_and_apply", func(t *testing.T) {
+		r := &fakeExecRunner{
+			runFn: func(_ []string) (executil.Result, error) {
+				return executil.Result{Stderr: "Error from server (Forbidden)"}, errors.New("exit status 1")
+			},
+		}
+		if err := StartPostgres(context.Background(), PostgresOptions{Runner: r}); err == nil {
+			t.Fatal("expected error when namespace creation fails")
+		}
+		if len(r.calls) != 1 {
+			t.Fatalf("expected 1 call, got %d: %v", len(r.calls), r.calls)
+		}
+	})
+
+	t.Run("invalid_namespace_rejected", func(t *testing.T) {
+		r := &fakeExecRunner{
+			runFn: func(_ []string) (executil.Result, error) { return executil.Result{}, nil },
+		}
+		if err := StartPostgres(context.Background(), PostgresOptions{Namespace: "INVALID_NS", Runner: r}); err == nil {
+			t.Fatal("expected validation error for invalid namespace")
+		}
+		if len(r.calls) != 0 {
+			t.Fatalf("expected no kubectl calls for invalid namespace, got %v", r.calls)
+		}
+	})
+}
+
+func TestInstallPostgresAppliedOption(t *testing.T) {
+	t.Setenv("AX_HOME", t.TempDir())
+	const (
+		srvImg    = "ghcr.io/google/ax/ax-server@sha256:5382526a63b0cabf694ac3e0b7ac5fe95c94975c563677e7078169f05ff911b0"
+		runnerImg = "ghcr.io/google/ax/ax-runner-volume@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	)
+
+	newSubstrateRunner := func() *fakeExecRunner {
+		return &fakeExecRunner{
+			runFn: func(args []string) (executil.Result, error) {
+				joined := strings.Join(args, " ")
+				switch {
+				case strings.Contains(joined, "get deployment ate-api-server -o json"):
+					return executil.Result{Stdout: `{"spec":{"template":{"spec":{"containers":[{"name":"ate-api-server","args":["--authz-bootstrap-owners=system:serviceaccount:ax-system:ax-server"]}]}}}}`}, nil
+				case strings.Contains(joined, "get deployment atenet-router -o json"):
+					return executil.Result{Stdout: `{"spec":{"template":{"spec":{"containers":[{"name":"atenet-router","args":["--ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/ax-system/sa/ax-server"]}]}}}}`}, nil
+				case strings.Contains(joined, "get configmap k8s-credential-provider-namespace-policy -o json"):
+					return executil.Result{Stdout: `{"data":{"namespace-policy.yaml":"policies:\n- atespace: default\n  allowedNamespaces:\n  - ax-system\n  - default\n  secretSelector:\n    matchLabels:\n      ax.io/credential: \"true\"\n"}}`}, nil
+				case strings.Contains(joined, "get secret ax-postgres"):
+					return executil.Result{Stdout: "secret/ax-postgres\n"}, nil
+				default:
+					return executil.Result{}, nil
+				}
+			},
+		}
+	}
+
+	t.Run("skips_apply_when_already_started_but_still_waits", func(t *testing.T) {
+		r := newSubstrateRunner()
+		var out bytes.Buffer
+		err := Install(context.Background(), InstallOptions{
+			KubeContext:       "ax-local",
+			Namespace:         "ax-system",
+			ServerImage:       srvImg,
+			RunnerVolumeImage: runnerImg,
+			PostgresApplied:   true,
+			Runner:            r,
+			Out:               &out,
+		})
+		if err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		var sawPostgresWait, sawServerApply bool
+		for i, c := range r.calls {
+			joined := strings.Join(c, " ")
+			if strings.Contains(joined, "create namespace") {
+				t.Errorf("unexpected create namespace when PostgresApplied=true: %q", joined)
+			}
+			if strings.Contains(joined, "get secret ax-postgres") {
+				t.Errorf("unexpected secret check when PostgresApplied=true: %q", joined)
+			}
+			if strings.Contains(joined, "apply -f -") && strings.Contains(r.stdins[i], "kind: StatefulSet") {
+				t.Errorf("unexpected ax-postgres apply when PostgresApplied=true")
+			}
+			if strings.Contains(joined, "rollout status statefulset/ax-postgres") {
+				sawPostgresWait = true
+			}
+			if strings.Contains(joined, "apply -f -") && strings.Contains(r.stdins[i], "name: ax-server") {
+				if !sawPostgresWait {
+					t.Errorf("ax-server applied before waiting for statefulset/ax-postgres")
+				}
+				sawServerApply = true
+			}
+		}
+		if !sawPostgresWait {
+			t.Fatal("expected rollout status wait for statefulset/ax-postgres")
+		}
+		if !sawServerApply {
+			t.Fatal("expected ax-server apply")
+		}
+		if !strings.Contains(out.String(), `==> Waiting for ax-postgres in namespace "ax-system"...`) {
+			t.Errorf("expected waiting message in output:\n%s", out.String())
+		}
+	})
+
+	t.Run("applies_postgres_when_not_started_earlier", func(t *testing.T) {
+		r := newSubstrateRunner()
+		err := Install(context.Background(), InstallOptions{
+			KubeContext:       "ax-local",
+			Namespace:         "ax-system",
+			ServerImage:       srvImg,
+			RunnerVolumeImage: runnerImg,
+			Runner:            r,
+		})
+		if err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		var sawPostgresApply, sawPostgresWait bool
+		for i, c := range r.calls {
+			joined := strings.Join(c, " ")
+			if strings.Contains(joined, "apply -f -") && strings.Contains(r.stdins[i], "kind: StatefulSet") {
+				sawPostgresApply = true
+			}
+			if strings.Contains(joined, "rollout status statefulset/ax-postgres") {
+				sawPostgresWait = true
+			}
+		}
+		if !sawPostgresApply || !sawPostgresWait {
+			t.Fatalf("sawPostgresApply=%v sawPostgresWait=%v, want both true", sawPostgresApply, sawPostgresWait)
+		}
+	})
 }
