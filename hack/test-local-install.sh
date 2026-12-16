@@ -97,7 +97,7 @@ if [[ -n "${AX_VERSION:-}" ]]; then
   "${AX}" install
 
   log "Running examples/simple.yaml..."
-  "${AX}" apply -f "${REPO_ROOT}/examples/simple.yaml"
+  "${AX}" create -f "${REPO_ROOT}/examples/simple.yaml"
   "${AX}" resume task simple-task
   "${AX}" ssh simple-task -- ls -la /workspace > /dev/null
   "${AX}" suspend task simple-task
@@ -156,7 +156,7 @@ else
 fi
 
 log "Running a task from ${task_image}..."
-"${AX}" apply -f - << EOF
+"${AX}" create -f - << EOF
 apiVersion: ax.io/v1alpha1
 kind: Task
 metadata:

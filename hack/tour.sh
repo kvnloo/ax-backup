@@ -110,10 +110,10 @@ run() {
   "$@"
 }
 
-# expect_fail runs a command that must fail and shows its error. apply prints
+# expect_fail runs a command that must fail and shows its error. create prints
 # itself.
 expect_fail() {
-  if [[ "$1" != "apply" ]]; then
+  if [[ "$1" != "create" ]]; then
     show "$@"
   fi
   if "$@"; then
@@ -122,12 +122,12 @@ expect_fail() {
   fi
 }
 
-# apply prints the manifest on stdin and applies it.
-apply() {
+# create prints the manifest on stdin and creates it.
+create() {
   local manifest
   manifest="$(cat)"
-  printf '%s$ ax apply -f - <<EOF%s\n%s\n%sEOF%s\n' "${cyan}" "${reset}" "${manifest}" "${cyan}" "${reset}"
-  "${AX_BIN}" apply -f - <<< "${manifest}"
+  printf '%s$ ax create -f - <<EOF%s\n%s\n%sEOF%s\n' "${cyan}" "${reset}" "${manifest}" "${cyan}" "${reset}"
+  "${AX_BIN}" create -f - <<< "${manifest}"
 }
 
 ax() {
@@ -210,7 +210,7 @@ say "runner image: ${AX_TASK_IMAGE}"
 
 step "1. The smallest Task"
 say "A Task is immutable. Creating it provisions a sandbox, which starts suspended."
-apply << EOF
+create << EOF
 apiVersion: ax.io/v1alpha1
 kind: Task
 metadata:
@@ -237,7 +237,7 @@ expect_fail ax ssh "${SIMPLE_TASK}" -- git ls-remote https://github.com/chalk/ch
 run ax delete task "${SIMPLE_TASK}"
 
 step "2. A Gateway: the only way out of a sandbox"
-apply << EOF
+create << EOF
 apiVersion: ax.io/v1alpha1
 kind: Gateway
 metadata:
@@ -253,7 +253,7 @@ step "3. A Workspace: prepared once, snapshotted, reused by every task"
 say "Setup clones a repository, writes files (here, a small agent), and runs"
 say "commands in a setup sandbox that setup.gateway lets reach GitHub. The"
 say "MCP servers are handed to every task's agent."
-apply << EOF
+create << EOF
 apiVersion: ax.io/v1alpha1
 kind: Workspace
 metadata:
@@ -316,7 +316,7 @@ run ax describe workspace "${WORKSPACE}"
 step "4. Bring your own agent"
 say "The task names a goal and spec.config; the runner hands them to the agent"
 say "as files, along with the session ID and the Workspace's MCP servers."
-apply << EOF
+create << EOF
 apiVersion: ax.io/v1alpha1
 kind: Task
 metadata:
@@ -365,7 +365,7 @@ say "heartbeat after resume: ${after}"
 say "The agent picked up its saved progress and kept counting."
 
 step "6. Tasks are immutable"
-expect_fail apply << EOF
+expect_fail create << EOF
 apiVersion: ax.io/v1alpha1
 kind: Task
 metadata:
@@ -383,7 +383,7 @@ step "7. Fan out: many tasks, one snapshot, isolated copies"
 say "Two tasks bind the same Workspace with different goals and config."
 for spec in "${FANOUT_A}|Find the JavaScript.|chalk|*.js" "${FANOUT_B}|Find the docs.|chalk|*.md"; do
   IFS='|' read -r name goal dir pattern <<< "${spec}"
-  apply << EOF
+  create << EOF
 apiVersion: ax.io/v1alpha1
 kind: Task
 metadata:
@@ -433,7 +433,7 @@ else
   say "The Gateway sets the x-goog-api-key header on requests to the Gemini API"
   say "outside the sandbox, so the task holds only a placeholder. It also lets"
   say "setup reach PyPI and GitHub."
-  apply << EOF
+  create << EOF
 apiVersion: ax.io/v1alpha1
 kind: Gateway
 metadata:
@@ -452,7 +452,7 @@ spec:
         hostnames: ["github.com", "*.github.com", "*.githubusercontent.com"]
 EOF
   say "Setup installs the SDK into the workspace, so every task starts with it."
-  apply << EOF
+  create << EOF
 apiVersion: ax.io/v1alpha1
 kind: Workspace
 metadata:
@@ -486,7 +486,7 @@ spec:
     commands:
       - "python3 -m venv .venv && .venv/bin/pip install --quiet --disable-pip-version-check google-genai"
 EOF
-  apply << EOF
+  create << EOF
 apiVersion: ax.io/v1alpha1
 kind: Task
 metadata:
@@ -521,7 +521,7 @@ fi
 
 step "9. Atespaces: one name, separate tenants"
 for atespace in "${TENANTS[@]}"; do
-  apply << EOF
+  create << EOF
 apiVersion: ax.io/v1alpha1
 kind: Task
 metadata:
@@ -544,7 +544,7 @@ done
 
 step "10. Models"
 say "A Model names a provider model and the Secret that holds its API key."
-apply << EOF
+create << EOF
 apiVersion: ax.io/v1alpha1
 kind: Model
 metadata:
