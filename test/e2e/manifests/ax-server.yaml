@@ -92,6 +92,15 @@ spec:
             limits:
               cpu: 1000m
               memory: 1Gi
+          # ax-server migrates the database before it serves /healthz. This gives
+          # it ten minutes, the limit in cmd/ax-server, before the liveness probe
+          # applies.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 120
           readinessProbe:
             httpGet:
               path: /healthz

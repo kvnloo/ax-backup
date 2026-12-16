@@ -63,7 +63,13 @@ var (
 	_ lock.Locker = (*Store)(nil)
 )
 
-// Open connects to the database at connURL and creates any missing tables.
+// connectTimeout bounds reaching the database, so an unreachable one fails
+// long before the time ctx allows for migrations.
+const connectTimeout = 30 * time.Second
+
+// Open connects to the database at connURL and applies the schema migrations
+// it does not have yet. ctx bounds both, including the wait for another replica
+// that is migrating.
 func Open(ctx context.Context, connURL string, opts Options) (*Store, error) {
 	if opts.LockTTL <= 0 {
 		opts.LockTTL = 30 * time.Second
@@ -80,11 +86,14 @@ func Open(ctx context.Context, connURL string, opts Options) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connecting to postgres: %w", err)
 	}
-	if err := pool.Ping(ctx); err != nil {
+	pingCtx, cancel := context.WithTimeout(ctx, connectTimeout)
+	err = pool.Ping(pingCtx)
+	cancel()
+	if err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("connecting to postgres: %w", err)
 	}
-	if err := createSchema(ctx, pool); err != nil {
+	if err := applyMigrations(ctx, pool); err != nil {
 		pool.Close()
 		return nil, err
 	}

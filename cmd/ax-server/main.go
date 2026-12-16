@@ -133,7 +133,10 @@ func main() {
 		"runnerVolumeImage", runnerVolumeImage,
 	)
 
-	openCtx, openCancel := context.WithTimeout(context.Background(), time.Minute)
+	// Open applies schema migrations, and may first wait for another replica
+	// that is applying them. The startupProbe in deploy/ax-server.yaml allows
+	// the same time.
+	openCtx, openCancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	backend, err := postgres.Open(openCtx, storeURL, postgres.Options{})
 	openCancel()
 	if err != nil {
